@@ -35,6 +35,8 @@ when you right-click a taskbar button on Windows 11.
   changes the volume.
 * Apps that play audio from child processes (Chrome, Firefox, Discord, etc.)
   are supported.
+* Optionally, an app's volume goes back to 100% when it closes, so it isn't
+  still turned down the next time you open it.
 
 ## How it works
 
@@ -50,6 +52,13 @@ it inserts the slider into the jump list.
 - wheelStep: 2
   $name: Mouse wheel step
   $description: Volume change (in %) per mouse wheel notch over the slider
+- resetOnClose: never
+  $name: Reset the volume to 100% when an app closes
+  $description: Only affects apps whose volume was changed with the slider
+  $options:
+  - never: Never
+  - windows: When its last window closes (if it plays on in the tray, once it stops)
+  - exit: Only when it fully exits
 */
 // ==/WindhawkModSettings==
 
@@ -59,6 +68,8 @@ it inserts the slider into the jump list.
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -100,9 +111,16 @@ struct JumpListVolumeInfo {
     DWORD muted;
 };
 
+enum class ResetOnClose {
+    Never,
+    Windows,  // When the app's last window closes.
+    Exit,     // When the app's processes exit.
+};
+
 struct {
-    // Written on the Windhawk engine thread, read on the jump list UI thread.
+    // Written on the Windhawk engine thread, read on other threads.
     std::atomic<int> wheelStep;
+    std::atomic<ResetOnClose> resetOnClose;
 } g_settings;
 
 bool g_isShellExperienceHost;
@@ -110,6 +128,13 @@ bool g_isShellExperienceHost;
 void LoadSettings() {
     int wheelStep = Wh_GetIntSetting(L"wheelStep");
     g_settings.wheelStep = wheelStep < 1 ? 1 : wheelStep;
+
+    PCWSTR resetOnClose = Wh_GetStringSetting(L"resetOnClose");
+    g_settings.resetOnClose =
+        wcscmp(resetOnClose, L"windows") == 0 ? ResetOnClose::Windows
+        : wcscmp(resetOnClose, L"exit") == 0  ? ResetOnClose::Exit
+                                              : ResetOnClose::Never;
+    Wh_FreeStringSetting(resetOnClose);
 }
 
 // The module handle of the mod itself, as opposed to the host exe. Window
@@ -181,8 +206,6 @@ bool RunFromWindowThread(HWND hWnd,
 ////////////////////////////////////////////////////////////////////////////////
 // explorer.exe: audio sessions.
 
-IMMDeviceEnumerator* g_pDeviceEnumerator;
-
 const GUID XIID_IMMDeviceEnumerator = {
     0xA95664D2,
     0x9614,
@@ -199,38 +222,23 @@ const GUID XIID_IAudioSessionManager2 = {
     0x484F,
     {0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F}};
 
-void SndVolInit() {
-    HRESULT hr = CoCreateInstance(
-        XIID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
-        XIID_IMMDeviceEnumerator, (LPVOID*)&g_pDeviceEnumerator);
-    if (FAILED(hr)) {
-        g_pDeviceEnumerator = NULL;
-    }
-}
-
-void SndVolUninit() {
-    if (g_pDeviceEnumerator) {
-        g_pDeviceEnumerator->Release();
-        g_pDeviceEnumerator = NULL;
-    }
-}
-
 // Receives the session's process ID and its volume interface.
 using AudioSessionCallback =
     std::function<void(DWORD pid, ISimpleAudioVolume* volume)>;
 
 // Iterates over all audio sessions of the default render device.
 void ForEachAudioSession(const AudioSessionCallback& callback) {
-    if (!g_pDeviceEnumerator) {
-        SndVolInit();
-        if (!g_pDeviceEnumerator) {
-            return;
-        }
+    winrt::com_ptr<IMMDeviceEnumerator> deviceEnumerator;
+    HRESULT hr = CoCreateInstance(
+        XIID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
+        XIID_IMMDeviceEnumerator, deviceEnumerator.put_void());
+    if (FAILED(hr)) {
+        return;
     }
 
     winrt::com_ptr<IMMDevice> defaultDevice;
-    HRESULT hr = g_pDeviceEnumerator->GetDefaultAudioEndpoint(
-        eRender, eConsole, defaultDevice.put());
+    hr = deviceEnumerator->GetDefaultAudioEndpoint(eRender, eConsole,
+                                                   defaultDevice.put());
     if (FAILED(hr)) {
         return;
     }
@@ -416,11 +424,508 @@ std::vector<DWORD> FindAudioSessionPids(const std::vector<DWORD>& appPids) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// explorer.exe: reset the volume when an app closes.
+//
+// Windows remembers the volume of each app, so an app which was turned down
+// would still be turned down the next time it's opened. Once the slider or the
+// mute button was used for an app, a background thread watches the app, and
+// puts its volume back to 100% when it closes, if that's enabled.
+//
+// Windows saves the volume of a session even after its process has exited, as
+// long as something still holds the session. That's why the sessions of a
+// watched app are held until then.
+
+struct WatchRequest {
+    std::vector<DWORD> appPids;
+    std::vector<DWORD> sessionPids;
+};
+
+std::mutex g_watchMutex;
+std::vector<WatchRequest> g_watchRequests;  // Guarded by g_watchMutex.
+
+HANDLE g_watchThread;
+HANDLE g_watchEvent;  // Wakes the thread up.
+std::atomic<bool> g_watchStop;
+
+std::wstring GetProcessPath(DWORD pid) {
+    winrt::handle process(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    WCHAR path[MAX_PATH * 2];
+    DWORD size = ARRAYSIZE(path);
+    if (!process || !QueryFullProcessImageName(process.get(), 0, path, &size)) {
+        return {};
+    }
+
+    return std::wstring(path, size);
+}
+
+// Only used from the watch thread.
+class AppWatcher {
+   public:
+    void Check(const std::vector<WatchRequest>& requests) {
+        ResetOnClose mode = g_settings.resetOnClose;
+
+        if (!m_loaded) {
+            Load();
+        }
+
+        if (mode == ResetOnClose::Never) {
+            if (!m_apps.empty() || !m_pendingPaths.empty()) {
+                m_apps.clear();
+                m_pendingPaths.clear();
+                Save();
+            }
+            return;
+        }
+
+        bool changed = !requests.empty();
+        for (const auto& request : requests) {
+            Watch(request.appPids, request.sessionPids);
+        }
+
+        std::unordered_set<DWORD> processesWithWindows;
+        if (mode == ResetOnClose::Windows && !m_apps.empty()) {
+            processesWithWindows = GetProcessesWithWindows();
+        }
+
+        for (auto it = m_apps.begin(); it != m_apps.end();) {
+            if (IsClosed(*it, mode, processesWithWindows)) {
+                ResetVolume(*it);
+                it = m_apps.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+
+        if (!m_pendingPaths.empty() && ResetPending()) {
+            changed = true;
+        }
+
+        if (changed) {
+            Save();
+        }
+    }
+
+    // Waits until there's something to check.
+    void Wait(HANDLE wakeEvent) {
+        HANDLE handles[MAXIMUM_WAIT_OBJECTS] = {wakeEvent};
+        DWORD count = 1;
+        bool poll = !m_pendingPaths.empty();
+
+        for (const auto& app : m_apps) {
+            if (!app.exitOnly &&
+                g_settings.resetOnClose == ResetOnClose::Windows) {
+                poll = true;
+            }
+
+            for (const auto& process : app.processes) {
+                if (count < MAXIMUM_WAIT_OBJECTS) {
+                    handles[count++] = process.handle.get();
+                } else {
+                    poll = true;
+                }
+            }
+        }
+
+        DWORD timeout = poll ? 1500 : !m_loaded ? 3000 : INFINITE;
+        if (WaitForMultipleObjects(count, handles, FALSE, timeout) ==
+            WAIT_FAILED) {
+            Wh_Log(L"WaitForMultipleObjects failed: %u", GetLastError());
+            WaitForSingleObject(wakeEvent, 3000);
+        }
+    }
+
+   private:
+    struct Process {
+        DWORD pid;
+        ULONGLONG creationTime;
+        winrt::handle handle;
+    };
+
+    struct Session {
+        DWORD pid;
+        winrt::com_ptr<ISimpleAudioVolume> volume;
+    };
+
+    struct App {
+        std::vector<Process> processes;  // The ones which are still running.
+        std::vector<Session> sessions;
+        std::vector<std::wstring> paths;  // Of the sessions' processes.
+        bool exitOnly = false;            // Its windows can't be relied on.
+        bool hadWindows = false;
+        ULONGLONG noWindowsSince = 0;
+    };
+
+    static constexpr WCHAR kStorageName[] = L"watchedApps";
+    static constexpr size_t kStorageSize = 8192;
+
+    std::vector<App> m_apps;
+    // Apps which were closed when nobody was watching, such as by shutting the
+    // computer down. Their volume is reset when they're next seen.
+    std::vector<std::wstring> m_pendingPaths;
+    bool m_loaded = false;
+
+    template <typename T>
+    static bool Contains(const std::vector<T>& values, const T& value) {
+        return std::find(values.begin(), values.end(), value) != values.end();
+    }
+
+    static bool IsSamePath(const std::wstring& a, const std::wstring& b) {
+        return _wcsicmp(a.c_str(), b.c_str()) == 0;
+    }
+
+    static void AddProcess(App& app, DWORD pid) {
+        for (const auto& process : app.processes) {
+            if (process.pid == pid) {
+                return;
+            }
+        }
+
+        winrt::handle handle(OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        if (!handle) {
+            Wh_Log(L"Can't watch process %u: %u", pid, GetLastError());
+            return;
+        }
+
+        // Store apps are suspended and their windows are moved around, only
+        // rely on their processes.
+        if (IsImmersiveProcess(handle.get())) {
+            app.exitOnly = true;
+        }
+
+        app.processes.push_back(
+            {pid, GetProcessCreationTime(pid), std::move(handle)});
+    }
+
+    static void HoldSessions(App& app, const std::vector<DWORD>& pids) {
+        std::erase_if(app.sessions, [&](const Session& session) {
+            return Contains(pids, session.pid);
+        });
+
+        ForEachAudioSession([&](DWORD pid, ISimpleAudioVolume* volume) {
+            if (Contains(pids, pid)) {
+                Session session{.pid = pid};
+                session.volume.copy_from(volume);
+                app.sessions.push_back(std::move(session));
+            }
+        });
+
+        for (DWORD pid : pids) {
+            std::wstring path = GetProcessPath(pid);
+            if (!path.empty() && !Contains(app.paths, path)) {
+                app.paths.push_back(std::move(path));
+            }
+        }
+    }
+
+    void Watch(const std::vector<DWORD>& appPids,
+               const std::vector<DWORD>& sessionPids) {
+        App app;
+
+        // Continue from what's already known about the app.
+        for (auto it = m_apps.begin(); it != m_apps.end();) {
+            bool same = std::any_of(it->processes.begin(), it->processes.end(),
+                                    [&](const Process& process) {
+                                        return Contains(appPids, process.pid);
+                                    });
+            if (!same) {
+                ++it;
+                continue;
+            }
+
+            if (app.processes.empty()) {
+                app = std::move(*it);
+            } else {
+                for (auto& session : it->sessions) {
+                    app.sessions.push_back(std::move(session));
+                }
+                for (auto& path : it->paths) {
+                    if (!Contains(app.paths, path)) {
+                        app.paths.push_back(std::move(path));
+                    }
+                }
+            }
+
+            it = m_apps.erase(it);
+        }
+
+        for (DWORD pid : appPids) {
+            AddProcess(app, pid);
+        }
+        for (DWORD pid : sessionPids) {
+            AddProcess(app, pid);
+        }
+
+        HoldSessions(app, sessionPids);
+
+        std::erase_if(m_pendingPaths, [&](const std::wstring& pending) {
+            return std::any_of(app.paths.begin(), app.paths.end(),
+                               [&](const std::wstring& path) {
+                                   return IsSamePath(path, pending);
+                               });
+        });
+
+        if (!app.processes.empty()) {
+            Wh_Log(L"Watching %s: processes=%d, sessions=%d",
+                   app.paths.empty() ? L"?" : app.paths[0].c_str(),
+                   (int)app.processes.size(), (int)app.sessions.size());
+            m_apps.push_back(std::move(app));
+        }
+    }
+
+    static bool IsPlaying(const App& app) {
+        for (const auto& session : app.sessions) {
+            winrt::com_ptr<IAudioSessionControl> control;
+            AudioSessionState state;
+            if (SUCCEEDED(session.volume->QueryInterface(
+                    __uuidof(IAudioSessionControl), control.put_void())) &&
+                SUCCEEDED(control->GetState(&state)) &&
+                state == AudioSessionStateActive) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    static bool IsClosed(App& app,
+                         ResetOnClose mode,
+                         const std::unordered_set<DWORD>& processesWithWindows) {
+        std::erase_if(app.processes, [](const Process& process) {
+            return WaitForSingleObject(process.handle.get(), 0) ==
+                   WAIT_OBJECT_0;
+        });
+
+        if (app.processes.empty()) {
+            return true;
+        }
+
+        if (mode != ResetOnClose::Windows || app.exitOnly) {
+            return false;
+        }
+
+        std::vector<DWORD> pids;
+        for (const auto& process : app.processes) {
+            if (processesWithWindows.contains(process.pid)) {
+                app.hadWindows = true;
+                app.noWindowsSince = 0;
+                return false;
+            }
+
+            pids.push_back(process.pid);
+        }
+
+        if (!app.hadWindows) {
+            return false;
+        }
+
+        // Give the app some time, it might be replacing its window.
+        ULONGLONG now = GetTickCount64();
+        if (!app.noWindowsSince) {
+            app.noWindowsSince = now;
+        }
+        if (now - app.noWindowsSince < 2500) {
+            return false;
+        }
+
+        // It's still running, in the tray. Don't make it loud while it's being
+        // listened to. The sessions are refreshed, as browsers replace their
+        // audio process from time to time.
+        HoldSessions(app, FindAudioSessionPids(pids));
+        return !IsPlaying(app);
+    }
+
+    void ResetVolume(App& app) {
+        Wh_Log(L"Closed, resetting the volume: %s",
+               app.paths.empty() ? L"?" : app.paths[0].c_str());
+
+        for (const auto& session : app.sessions) {
+            session.volume->SetMasterVolume(1.0f, nullptr);
+            session.volume->SetMute(FALSE, nullptr);
+        }
+
+        if (app.sessions.empty()) {
+            for (auto& path : app.paths) {
+                m_pendingPaths.push_back(std::move(path));
+            }
+        }
+    }
+
+    bool ResetPending() {
+        bool changed = false;
+
+        ForEachAudioSession([&](DWORD pid, ISimpleAudioVolume* volume) {
+            std::wstring path = GetProcessPath(pid);
+            auto it = std::find_if(m_pendingPaths.begin(), m_pendingPaths.end(),
+                                   [&](const std::wstring& pending) {
+                                       return IsSamePath(path, pending);
+                                   });
+            if (it != m_pendingPaths.end()) {
+                Wh_Log(L"Opened again, resetting the volume: %s", path.c_str());
+                volume->SetMasterVolume(1.0f, nullptr);
+                volume->SetMute(FALSE, nullptr);
+                m_pendingPaths.erase(it);
+                changed = true;
+            }
+        });
+
+        return changed;
+    }
+
+    // The watched apps are stored, in case the mod is unloaded or explorer.exe
+    // exits before they're closed. The format is:
+    // path|pid:creationTime|pid:creationTime*path|pid:creationTime
+    void Save() {
+        std::wstring value;
+        auto append = [&](const std::wstring& entry) {
+            if (value.size() + entry.size() + 2 < kStorageSize) {
+                if (!value.empty()) {
+                    value += L'*';
+                }
+                value += entry;
+            }
+        };
+
+        for (const auto& app : m_apps) {
+            for (std::wstring entry : app.paths) {
+                for (const auto& process : app.processes) {
+                    entry += L'|' + std::to_wstring(process.pid) + L':' +
+                             std::to_wstring(process.creationTime);
+                }
+                append(entry);
+            }
+        }
+
+        for (const auto& path : m_pendingPaths) {
+            append(path);
+        }
+
+        Wh_SetStringValue(kStorageName, value.c_str());
+    }
+
+    static std::vector<std::wstring> Split(const std::wstring& value,
+                                           WCHAR separator) {
+        std::vector<std::wstring> parts;
+        for (size_t start = 0; start <= value.size();) {
+            size_t end = value.find(separator, start);
+            if (end == value.npos) {
+                end = value.size();
+            }
+            parts.push_back(value.substr(start, end - start));
+            start = end + 1;
+        }
+        return parts;
+    }
+
+    void Load() {
+        // Folder windows can have an explorer.exe of their own. Leave the
+        // stored apps to the one with the taskbar.
+        HWND taskbarWnd = FindWindow(L"Shell_TrayWnd", nullptr);
+        if (!taskbarWnd) {
+            return;  // Starting up, try again later.
+        }
+
+        m_loaded = true;
+
+        DWORD taskbarPid = 0;
+        GetWindowThreadProcessId(taskbarWnd, &taskbarPid);
+        if (taskbarPid != GetCurrentProcessId()) {
+            return;
+        }
+
+        std::vector<WCHAR> buffer(kStorageSize);
+        Wh_GetStringValue(kStorageName, buffer.data(), buffer.size());
+
+        for (const auto& entry : Split(buffer.data(), L'*')) {
+            auto parts = Split(entry, L'|');
+            if (parts[0].empty()) {
+                continue;
+            }
+
+            std::vector<DWORD> pids;
+            for (size_t i = 1; i < parts.size(); i++) {
+                PWSTR end;
+                DWORD pid = wcstoul(parts[i].c_str(), &end, 10);
+                ULONGLONG creationTime =
+                    *end == L':' ? _wcstoui64(end + 1, nullptr, 10) : 0;
+                if (pid && creationTime &&
+                    GetProcessCreationTime(pid) == creationTime) {
+                    pids.push_back(pid);
+                }
+            }
+
+            if (pids.empty()) {
+                m_pendingPaths.push_back(parts[0]);
+            } else {
+                Watch(pids, FindAudioSessionPids(pids));
+            }
+        }
+
+        Wh_Log(L"Loaded: watching=%d, pending=%d", (int)m_apps.size(),
+               (int)m_pendingPaths.size());
+    }
+};
+
+DWORD WINAPI WatchThreadProc(LPVOID) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    {
+        AppWatcher watcher;
+        while (!g_watchStop) {
+            std::vector<WatchRequest> requests;
+            {
+                std::lock_guard<std::mutex> lock(g_watchMutex);
+                requests.swap(g_watchRequests);
+            }
+
+            watcher.Check(requests);
+            watcher.Wait(g_watchEvent);
+        }
+    }
+
+    if (SUCCEEDED(hr)) {
+        CoUninitialize();
+    }
+
+    return 0;
+}
+
+void StartWatchThread() {
+    g_watchEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (g_watchEvent) {
+        g_watchThread =
+            CreateThread(nullptr, 0, WatchThreadProc, nullptr, 0, nullptr);
+    }
+}
+
+void StopWatchThread() {
+    if (g_watchThread) {
+        g_watchStop = true;
+        SetEvent(g_watchEvent);
+        // No timeout: the mod's code must not be unloaded while the thread is
+        // still running.
+        WaitForSingleObject(g_watchThread, INFINITE);
+        CloseHandle(g_watchThread);
+        g_watchThread = nullptr;
+    }
+
+    if (g_watchEvent) {
+        CloseHandle(g_watchEvent);
+        g_watchEvent = nullptr;
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // explorer.exe: taskbar integration.
 
-// Audio session PIDs of the app whose jump list was opened last. Only accessed
-// from the taskbar thread.
+// PIDs of the app whose jump list was opened last, and of its audio sessions.
+// Only accessed from the taskbar thread.
+std::vector<DWORD> g_targetAppPids;
 std::vector<DWORD> g_targetSessionPids;
+// Whether the watch thread was told about it.
+bool g_targetWatched;
 
 HWND g_hostWnd;
 
@@ -517,6 +1022,22 @@ bool IsTargetSession(DWORD pid) {
                      pid) != g_targetSessionPids.end();
 }
 
+// Called when the volume of the target app was changed.
+void WatchTargetApp() {
+    if (g_targetWatched || g_targetSessionPids.empty() || !g_watchThread) {
+        return;
+    }
+
+    g_targetWatched = true;
+
+    {
+        std::lock_guard<std::mutex> lock(g_watchMutex);
+        g_watchRequests.push_back({g_targetAppPids, g_targetSessionPids});
+    }
+
+    SetEvent(g_watchEvent);
+}
+
 LRESULT CALLBACK HostWndProc(HWND hWnd,
                              UINT uMsg,
                              WPARAM wParam,
@@ -532,6 +1053,7 @@ LRESULT CALLBACK HostWndProc(HWND hWnd,
                     }
                 }
             });
+            WatchTargetApp();
             return 0;
         }
 
@@ -542,12 +1064,9 @@ LRESULT CALLBACK HostWndProc(HWND hWnd,
                     vol->SetMute(mute, nullptr);
                 }
             });
+            WatchTargetApp();
             return 0;
         }
-
-        case WM_DESTROY:
-            SndVolUninit();
-            break;
     }
 
     return DefWindowProc(hWnd, uMsg, wParam, lParam);
@@ -593,8 +1112,9 @@ void OnShowJumpView(void* taskGroup) {
         return;
     }
 
-    g_targetSessionPids =
-        FindAudioSessionPids(GetProcessIdsFromTaskGroup(taskGroup));
+    g_targetAppPids = GetProcessIdsFromTaskGroup(taskGroup);
+    g_targetSessionPids = FindAudioSessionPids(g_targetAppPids);
+    g_targetWatched = false;
 
     JumpListVolumeInfo info{};
     info.hostWnd = (ULONGLONG)(ULONG_PTR)g_hostWnd;
@@ -1377,7 +1897,12 @@ BOOL Wh_ModInit() {
         return g_shellThread != nullptr;
     }
 
-    return HookTaskbarDllSymbols();
+    if (!HookTaskbarDllSymbols()) {
+        return FALSE;
+    }
+
+    StartWatchThread();
+    return TRUE;
 }
 
 void Wh_ModUninit() {
@@ -1409,10 +1934,16 @@ void Wh_ModUninit() {
         UnregisterClass(kHostWndClass, GetModInstance());
         g_hostWndClassRegistered = false;
     }
+
+    StopWatchThread();
 }
 
 void Wh_ModSettingsChanged() {
     Wh_Log(L">");
 
     LoadSettings();
+
+    if (g_watchEvent) {
+        SetEvent(g_watchEvent);
+    }
 }
